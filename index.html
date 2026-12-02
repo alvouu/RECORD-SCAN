@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#111111">
+<title>Vinilo Scanner</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#111;color:#eee}
+  header{padding:12px 16px;background:#000;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:5}
+  main{padding:12px;max-width:640px;margin:0 auto}
+  h3{margin:18px 0 6px;font-size:17px;color:#e8b44a}
+  button{background:#e8b44a;border:0;padding:12px 16px;border-radius:8px;font-size:16px;color:#111;margin:4px 4px 4px 0;cursor:pointer}
+  button.sec{background:#333;color:#eee}
+  input,select{width:100%;padding:10px;margin:4px 0 8px;border-radius:8px;border:1px solid #444;background:#222;color:#eee;font-size:16px;box-sizing:border-box}
+  video{width:100%;border-radius:8px;background:#000;margin-top:6px}
+  .card{background:#1c1c1c;border-radius:10px;padding:10px;margin:8px 0;display:flex;gap:10px;align-items:center}
+  .card img{width:64px;height:64px;object-fit:cover;border-radius:6px;background:#333;flex-shrink:0}
+  .card .t{flex:1;min-width:0}
+  .small{font-size:13px;color:#aaa}
+  .msg{padding:10px;background:#222;border-radius:8px;margin:10px 0;font-size:14px;white-space:pre-wrap}
+  .hidden{display:none}
+  a{color:#e8b44a}
+</style>
+</head>
+<body>
+<header>
+  <strong>Vinilo Scanner</strong>
+  <button class="sec" id="btnSettings">Ajustes</button>
+</header>
+
+<main>
+  <section id="settings" class="hidden">
+    <h3>Ajustes</h3>
+    <label class="small">Token personal de Discogs (Settings → Developers → Generate new token)</label>
+    <input id="token" type="password" autocomplete="off" placeholder="Pega tu token aquí">
+    <label class="small">Usuario de Discogs (se detecta solo si puede)</label>
+    <input id="username" autocomplete="off">
+    <button id="btnSaveSettings">Guardar y cargar carpetas</button>
+    <div id="settingsMsg" class="small"></div>
+  </section>
+
+  <section>
+    <h3>Carpeta de destino</h3>
+    <select id="folder"></select>
+    <a href="#" id="btnNewFolder" class="small">+ crear carpeta nueva</a>
+  </section>
+
+  <section>
+    <h3>1. Escanear código de barras</h3>
+    <button id="btnCam">Iniciar cámara</button>
+    <button class="sec" id="btnStopCam">Detener</button>
+    <video id="video" playsinline muted></video>
+  </section>
+
+  <section>
+    <h3>2. Foto de la portada</h3>
+    <input type="file" id="coverFile" accept="image/*" capture="environment">
+    <div class="small">Lee el texto de la portada (OCR). Revisa y corrige artista y título antes de buscar.</div>
+    <input id="artist" placeholder="Artista">
+    <input id="title" placeholder="Título">
+    <button id="btnSearchText">Buscar</button>
+  </section>
+
+  <div id="status" class="msg hidden"></div>
+
+  <section>
+    <h3>Resultados</h3>
+    <div id="results"></div>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script>
+const API = 'https://api.discogs.com';
+const $ = id => document.getElementById(id);
+const cfg = () => ({ token: localStorage.getItem('dg_token') || '', user: localStorage.getItem('dg_user') || '' });
+
+function status(t){ const s = $('status'); s.textContent = t; s.classList.remove('hidden'); }
+function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function run(fn){
+  try { await fn(); }
+  catch(e){ status('Error: ' + e.message); }
+}
+
+async function api(path, opts = {}){
+  const { token } = cfg();
+  if(!token) throw new Error('Falta el token de Discogs en Ajustes');
+  const headers = { Authorization: `Discogs token=${token}` };
+  if(opts.body) headers['Content-Type'] = 'application/json';
+  const r = await fetch(API + path, { ...opts, headers });
+  if(!r.ok) throw new Error(`Discogs ${r.status} ${await r.text().catch(()=> '')}`);
+  return r.status === 204 ? null : r.json().catch(() => null);
+}
+
+// ---------- Ajustes y carpetas ----------
+$('token').value = cfg().token;
+$('username').value = cfg().user;
+if(!cfg().token) $('settings').classList.remove('hidden');
+$('btnSettings').onclick = () => $('settings').classList.toggle('hidden');
+
+$('btnSaveSettings').onclick = () => run(async () => {
+  localStorage.setItem('dg_token', $('token').value.trim());
+  if($('username').value.trim()) localStorage.setItem('dg_user', $('username').value.trim());
+  if(!localStorage.getItem('dg_user')){
+    const id = await api('/oauth/identity');
+    localStorage.setItem('dg_user', id.username);
+    $('username').value = id.username;
+  }
+  await loadFolders();
+  $('settingsMsg').textContent = 'Listo. Usuario: ' + cfg().user;
+});
+
+async function loadFolders(){
+  const { user } = cfg();
+  const data = await api(`/users/${user}/collection/folders`);
+  const sel = $('folder');
+  sel.innerHTML = '';
+  data.folders.filter(f => f.id !== 0).forEach(f => sel.add(new Option(`${f.name} (${f.count})`, f.id)));
+  const saved = localStorage.getItem('dg_folder');
+  if(saved && [...sel.options].some(o => o.value === saved)) sel.value = saved;
+}
+$('folder').onchange = () => localStorage.setItem('dg_folder', $('folder').value);
+
+$('btnNewFolder').onclick = e => { e.preventDefault(); run(async () => {
+  const name = prompt('Nombre de la carpeta nueva');
+  if(!name) return;
+  await api(`/users/${cfg().user}/collection/folders`, { method: 'POST', body: JSON.stringify({ name }) });
+  await loadFolders();
+  status(`Carpeta "${name}" creada`);
+}); };
+
+if(cfg().token) run(loadFolders);
+
+// ---------- Código de barras ----------
+let reader = null;
+function stopCam(){ if(reader) reader.reset(); }
+
+$('btnCam').onclick = () => run(async () => {
+  reader = reader || new ZXing.BrowserMultiFormatReader();
+  status('Apunta la cámara al código de barras...');
+  await reader.decodeFromVideoDevice(undefined, $('video'), (res) => {
+    if(res){
+      stopCam();
+      lookupBarcode(res.getText());
+    }
+  });
+});
+$('btnStopCam').onclick = stopCam;
+
+async function lookupBarcode(code){
+  await run(async () => {
+    status(`Buscando código ${code}...`);
+    const d = await api(`/database/search?barcode=${encodeURIComponent(code)}&type=release&per_page=25`);
+    showResults(d.results, `código ${code}`);
+  });
+}
+
+// ---------- Portada (OCR) ----------
+$('coverFile').onchange = e => run(async () => {
+  const file = e.target.files[0];
+  if(!file) return;
+  status('Leyendo la portada (puede tardar unos segundos)...');
+  const worker = await Tesseract.createWorker('eng+spa');
+  const { data: { text } } = await worker.recognize(file);
+  await worker.terminate();
+  const lines = text.split('\n').map(s => s.trim()).filter(s => s.length > 2);
+  $('artist').value = lines[0] || '';
+  $('title').value = lines[1] || '';
+  status('Revisa artista y título y pulsa Buscar.\nTexto leído: ' + lines.slice(0, 4).join(' | '));
+});
+
+$('btnSearchText').onclick = () => run(async () => {
+  const artist = $('artist').value.trim();
+  const title = $('title').value.trim();
+  if(!artist && !title){ status('Escribe artista o título'); return; }
+  const p = new URLSearchParams({ type: 'release', per_page: '25' });
+  if(artist) p.set('artist', artist);
+  if(title) p.set('release_title', title);
+  status('Buscando...');
+  const d = await api('/database/search?' + p.toString());
+  showResults(d.results, `${artist} ${title}`.trim());
+});
+
+// ---------- Resultados y añadir ----------
+function showResults(list, label){
+  const box = $('results');
+  box.innerHTML = '';
+  if(!list || !list.length){
+    status(`Sin resultados para ${label}. Prueba con la portada o escribe artista y título.`);
+    return;
+  }
+  status(`${list.length} resultados para ${label}`);
+  list.forEach(r => {
+    const meta = [r.year, r.country, (r.format || []).join(', '), r.catno, r.label && r.label[0]].filter(Boolean).join(' · ');
+    const div = document.createElement('div');
+    div.className = 'card';
+    div.innerHTML = `<img src="${esc(r.thumb || '')}" alt=""><div class="t"><div>${esc(r.title)}</div><div class="small">${esc(meta)}</div></div><button>Añadir</button>`;
+    div.querySelector('button').onclick = () => addRelease(r);
+    box.appendChild(div);
+  });
+}
+
+async function addRelease(r){
+  await run(async () => {
+    const folder = $('folder').value;
+    if(!folder){ status('Elige una carpeta primero'); return; }
+    const { user } = cfg();
+
+    // Aviso si ya está en la colección
+    try {
+      const owned = await api(`/users/${user}/collection/releases/${r.id}`);
+      if(owned && owned.releases && owned.releases.length){
+        const where = owned.releases.map(x => x.folder_id).join(', ');
+        if(!confirm(`"${r.title}" ya está en tu colección (carpeta id: ${where}). ¿Añadir otra copia?`)) return;
+      }
+    } catch(_) { /* si falla la comprobación, seguimos */ }
+
+    await api(`/users/${user}/collection/folders/${folder}/releases/${r.id}`, { method: 'POST' });
+    status(`Añadido: ${r.title}\nCarpeta: ${$('folder').selectedOptions[0].text}`);
+  });
+}
+</script>
+</body>
+</html>
